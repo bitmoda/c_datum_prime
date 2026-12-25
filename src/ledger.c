@@ -1999,6 +1999,205 @@ int prime_pool_empty_json(prime_pool *p, char *out, size_t out_len)
 	return 0;
 }
 
+static int finds_hash_owed(const prime_pool *p, const unsigned char hash[32])
+{
+	size_t i;
+	for (i = 0; i < p->nowed; i++) {
+		if (memcmp(p->owed[i].hash, hash, 32) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+int prime_pool_finds_json(prime_pool *p, char *out, size_t out_len)
+{
+	size_t i;
+	int w;
+	int first = 1;
+	char *cur;
+	size_t left;
+	FILE *bf;
+	char path[600], line[512];
+
+	if (!p || !out || out_len < 64) {
+		return -1;
+	}
+	pthread_mutex_lock(&p->mu);
+	cur = out;
+	left = out_len;
+	w = snprintf(cur, left,
+		     "{\"schema_version\":1,\"updated_at\":%llu,\"blocks_found\":%llu,"
+		     "\"finds\":[",
+		     (unsigned long long)time(NULL), (unsigned long long)p->blocks_found);
+	if (w < 0 || (size_t)w >= left) {
+		pthread_mutex_unlock(&p->mu);
+		return -1;
+	}
+	cur += w;
+	left -= (size_t)w;
+	for (i = 0; i < p->nowed; i++) {
+		char hex[65], block[65];
+		unsigned char rev[32];
+		size_t j, k;
+		uint64_t leftover = 0;
+		int first_p = 1;
+
+		for (k = 0; k < 32; k++) {
+			rev[k] = p->owed[i].hash[31 - k];
+		}
+		prime_hex_encode(p->owed[i].hash, 32, hex, sizeof hex);
+		prime_hex_encode(rev, 32, block, sizeof block);
+		w = snprintf(cur, left,
+			     "%s{\"height\":%u,\"hash\":\"%s\",\"block\":\"%s\",\"found_at\":%llu,"
+			     "\"value\":%llu,\"fee_bps\":%u,\"min_payout_sats\":%llu,"
+			     "\"settled\":%s,\"settled_at\":%llu,\"finder\":\"",
+			     first ? "" : ",", p->owed[i].height, hex, block,
+			     (unsigned long long)p->owed[i].at,
+			     (unsigned long long)p->owed[i].total, (unsigned)p->fee_bps,
+			     (unsigned long long)p->min_payout,
+			     p->owed[i].settled_at ? "true" : "false",
+			     (unsigned long long)p->owed[i].settled_at);
+		if (w < 0 || (size_t)w >= left) {
+			pthread_mutex_unlock(&p->mu);
+			return -1;
+		}
+		cur += w;
+		left -= (size_t)w;
+		first = 0;
+		json_escape_append(&cur, &left, p->owed[i].finder);
+		w = snprintf(cur, left, "\",\"miners\":[");
+		if (w < 0 || (size_t)w >= left) {
+			pthread_mutex_unlock(&p->mu);
+			return -1;
+		}
+		cur += w;
+		left -= (size_t)w;
+		for (j = 0; j < p->owed[i].nent; j++) {
+			double pct = p->owed[i].total
+					     ? ((double)p->owed[i].amounts[j] * 100.0
+						/ (double)p->owed[i].total)
+					     : 0.0;
+			w = snprintf(cur, left, "%s{\"id\":\"", j ? "," : "");
+			if (w < 0 || (size_t)w >= left) {
+				pthread_mutex_unlock(&p->mu);
+				return -1;
+			}
+			cur += w;
+			left -= (size_t)w;
+			json_escape_append(&cur, &left, p->owed[i].ents[j]);
+			w = snprintf(cur, left,
+				     "\",\"work\":0,\"datum_work\":0,\"public_work\":0,"
+				     "\"kind\":\"datum\",\"window_percent\":%.6f}",
+				     pct);
+			if (w < 0 || (size_t)w >= left) {
+				pthread_mutex_unlock(&p->mu);
+				return -1;
+			}
+			cur += w;
+			left -= (size_t)w;
+		}
+		w = snprintf(cur, left, "],\"payouts\":[");
+		if (w < 0 || (size_t)w >= left) {
+			pthread_mutex_unlock(&p->mu);
+			return -1;
+		}
+		cur += w;
+		left -= (size_t)w;
+		for (j = 0; j < p->owed[i].nent; j++) {
+			if (!p->owed[i].amounts[j]) {
+				continue;
+			}
+			w = snprintf(cur, left, "%s{\"id\":\"", first_p ? "" : ",");
+			if (w < 0 || (size_t)w >= left) {
+				pthread_mutex_unlock(&p->mu);
+				return -1;
+			}
+			cur += w;
+			left -= (size_t)w;
+			json_escape_append(&cur, &left, p->owed[i].ents[j]);
+			w = snprintf(cur, left, "\",\"sats\":%llu}",
+				     (unsigned long long)p->owed[i].amounts[j]);
+			if (w < 0 || (size_t)w >= left) {
+				pthread_mutex_unlock(&p->mu);
+				return -1;
+			}
+			cur += w;
+			left -= (size_t)w;
+			first_p = 0;
+		}
+		w = snprintf(cur, left, "],\"leftover_sats\":%llu}", (unsigned long long)leftover);
+		if (w < 0 || (size_t)w >= left) {
+			pthread_mutex_unlock(&p->mu);
+			return -1;
+		}
+		cur += w;
+		left -= (size_t)w;
+	}
+	snprintf(path, sizeof path, "%s.blocks", p->path);
+	bf = fopen(path, "r");
+	if (bf) {
+		while (fgets(line, sizeof line, bf)) {
+			unsigned height = 0;
+			char hex[65], finder[PRIME_MAX_IDENTITY];
+			unsigned long long split = 0, pool_paid = 0;
+			unsigned char hash[32], rev[32];
+			char block[65];
+			size_t k;
+
+			finder[0] = 0;
+			if (sscanf(line, "%u %64s %127s split=%llu pool=%llu", &height, hex, finder,
+				   &split, &pool_paid) < 2) {
+				continue;
+			}
+			if (prime_hex_decode(hex, hash, 32) != 0) {
+				continue;
+			}
+			if (finds_hash_owed(p, hash)) {
+				continue;
+			}
+			for (k = 0; k < 32; k++) {
+				rev[k] = hash[31 - k];
+			}
+			prime_hex_encode(rev, 32, block, sizeof block);
+			w = snprintf(cur, left,
+				     "%s{\"height\":%u,\"hash\":\"%s\",\"block\":\"%s\",\"found_at\":0,"
+				     "\"value\":%llu,\"fee_bps\":%u,\"min_payout_sats\":%llu,"
+				     "\"settled\":false,\"settled_at\":0,\"finder\":\"",
+				     first ? "" : ",", height, hex, block,
+				     (unsigned long long)(split + pool_paid), (unsigned)p->fee_bps,
+				     (unsigned long long)p->min_payout);
+			if (w < 0 || (size_t)w >= left) {
+				fclose(bf);
+				pthread_mutex_unlock(&p->mu);
+				return -1;
+			}
+			cur += w;
+			left -= (size_t)w;
+			first = 0;
+			json_escape_append(&cur, &left, finder);
+			w = snprintf(cur, left,
+				     "\",\"miners\":[],\"payouts\":[],\"leftover_sats\":%llu}",
+				     (unsigned long long)pool_paid);
+			if (w < 0 || (size_t)w >= left) {
+				fclose(bf);
+				pthread_mutex_unlock(&p->mu);
+				return -1;
+			}
+			cur += w;
+			left -= (size_t)w;
+		}
+		fclose(bf);
+	}
+	if (left < 3) {
+		pthread_mutex_unlock(&p->mu);
+		return -1;
+	}
+	memcpy(cur, "]}", 3);
+	pthread_mutex_unlock(&p->mu);
+	return 0;
+}
+
 int prime_pool_dump(prime_pool *p, FILE *out)
 {
 	size_t i, idx;
